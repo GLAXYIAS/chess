@@ -2455,7 +2455,71 @@ async function getPlayer(env, name) {
 // Shared login/register/update payload. The admin flag only drives the UI; every
 // admin endpoint re-checks the account name on the server.
 function accountPayload(player) {
-  return { player: publicPlayer(player), admin: isAdminName(player.username) };
+  return {
+    player: publicPlayer(player),
+    admin: isAdminName(player.username),
+    warnings: Number(player.warnings) || 0,
+    warningNote: player.warning_note || null
+  };
+}
+
+// Moderation columns are added on first use so an existing database needs no
+// manual migration. Duplicate-column errors mean the column already exists.
+let playerSchemaPromise = null;
+
+async function ensurePlayerSchema(env) {
+  if (!playerSchemaPromise) {
+    playerSchemaPromise = (async () => {
+      // One read tells us which moderation columns already exist. On a warm
+      // database that is the only query; previously every cold start fired
+      // four ALTER statements that failed with duplicate-column errors.
+      let existing = [];
+      try {
+        existing = (await sql(env, "PRAGMA table_info(players)")).rows;
+      } catch (err) {
+        // Older databases may not answer PRAGMA through the pipeline; the
+        // ALTER statements below still tolerate an already-present column.
+      }
+
+      const have = new Set(existing.map((row) => String(row.name || "").toLowerCase()));
+      const statements = [
+        ["banned_until", "ALTER TABLE players ADD COLUMN banned_until TEXT"],
+        ["ban_reason", "ALTER TABLE players ADD COLUMN ban_reason TEXT"],
+        ["warnings", "ALTER TABLE players ADD COLUMN warnings INTEGER DEFAULT 0"],
+        ["warning_note", "ALTER TABLE players ADD COLUMN warning_note TEXT"]
+      ];
+
+      for (const [column, statement] of statements) {
+        if (have.has(column)) continue;
+        try {
+          await sql(env, statement);
+        } catch (err) {
+          const message = String(err?.message || err).toLowerCase();
+          if (!message.includes("duplicate column") && !message.includes("already exists")) throw err;
+        }
+      }
+    })().catch((err) => {
+      playerSchemaPromise = null;
+      throw err;
+    });
+  }
+  return playerSchemaPromise;
+}
+
+// A ban is either the literal "forever" or an ISO timestamp in the future.
+function banState(player) {
+  const raw = player && player.banned_until ? String(player.banned_until) : "";
+  if (!raw) return null;
+  if (raw === "forever") return { forever: true, until: null };
+  const when = Date.parse(raw);
+  if (!Number.isFinite(when) || when <= Date.now()) return null;
+  return { forever: false, until: new Date(when).toISOString() };
+}
+
+function banText(player, state) {
+  const reason = player && player.ban_reason ? " Reason: " + player.ban_reason : "";
+  if (state.forever) return "This account is banned permanently." + reason;
+  return "This account is banned until " + new Date(state.until).toISOString() + "." + reason;
 }
 
 // Password hashes are one-way, so the console reports their state rather than a
@@ -2464,6 +2528,8 @@ function adminAccountView(row) {
   const pvp = parseJson(row.pvp, defaults.pvp);
   const bot = parseJson(row.bot, defaults.bot);
   const stored = String(row.password || "");
+  // Expired bans are no longer bans, so the console shows no ban flag for them.
+  const ban = banState(row);
   return {
     username: row.username,
     wins: Number(pvp.wins) || 0,
@@ -2474,6 +2540,10 @@ function adminAccountView(row) {
     inventory: parseJson(row.inventory, defaults.inventory).length,
     admin: isAdminName(row.username),
     passwordState: !stored ? "none" : stored.startsWith("pbkdf2$") ? "hashed" : "legacy",
+    warnings: Number(row.warnings) || 0,
+    warningNote: row.warning_note || null,
+    bannedUntil: ban ? (ban.forever ? "forever" : ban.until) : null,
+    banReason: ban ? (row.ban_reason || null) : null,
     updated_at: row.updated_at || null
   };
 }
@@ -2604,7 +2674,9 @@ async function verifyPassword(password, stored) {
 async function requirePlayer(env, body) {
   const name = normalizeUsername(body.username);
   if (!validUsername(name)) return null;
-  return authenticate(env, name, String(body.password || ""));
+  const player = await authenticate(env, name, String(body.password || ""));
+  if (!player || banState(player)) return null;
+  return player;
 }
 
 async function requireAdmin(env, body) {
@@ -2682,6 +2754,7 @@ export default {
         return error("Invalid JSON request body.");
       }
       if (!validObject(body)) return error("Request body must be a JSON object.");
+      await ensurePlayerSchema(env);
 
       // REGISTER
       if (path === "/account/register") {
@@ -2714,6 +2787,8 @@ export default {
         const name = normalizeUsername(body.username);
         const player = await authenticate(env, name, String(body.password || ""));
         if (!player) return error("Username or password is incorrect.", 401);
+        const ban = banState(player);
+        if (ban) return error(banText(player, ban), 403);
         return response(Object.assign({ success: true }, accountPayload(player)));
       }
 
@@ -2722,6 +2797,8 @@ export default {
         const name = normalizeUsername(body.username);
         const player = await authenticate(env, name, String(body.password || ""));
         if (!player) return error("Login required.", 401);
+        const ban = banState(player);
+        if (ban) return error(banText(player, ban), 403);
         if (!validStats(body)) return error("Invalid player data.");
         if (body.pvp !== undefined) player.pvp = body.pvp;
         if (body.bot !== undefined) player.bot = body.bot;
@@ -2984,6 +3061,78 @@ export default {
           target
         ]);
         return response({ success: true, reset: target });
+      }
+
+      // Ban a player: minutes is a positive integer, or 0 for a permanent ban.
+      if (path === "/admin/ban") {
+        const admin = await requireAdmin(env, body);
+        if (!admin) return error("Admin authorization required.", 403);
+        const target = normalizeUsername(body.target);
+        if (!validUsername(target)) return error("Invalid username.");
+        if (isAdminName(target)) return error("Administrator accounts cannot be banned.", 403);
+        const minutes = Number(body.minutes);
+        if (!Number.isFinite(minutes) || minutes < 0 || minutes > 5256000) {
+          return error("Ban length must be between 0 and 5256000 minutes.");
+        }
+        const player = await getPlayer(env, target);
+        if (!player) return error("Player not found.", 404);
+        const reason = String(body.reason || "").trim().slice(0, 160);
+        const until = minutes === 0 ? "forever" : new Date(Date.now() + minutes * 60000).toISOString();
+        await sql(env, "UPDATE players SET banned_until = ?, ban_reason = ?, updated_at = ? WHERE username = ?", [
+          until,
+          reason || null,
+          new Date().toISOString(),
+          target
+        ]);
+        return response({ success: true, target: target, until: until });
+      }
+
+      if (path === "/admin/unban") {
+        const admin = await requireAdmin(env, body);
+        if (!admin) return error("Admin authorization required.", 403);
+        const target = normalizeUsername(body.target);
+        if (!validUsername(target)) return error("Invalid username.");
+        const player = await getPlayer(env, target);
+        if (!player) return error("Player not found.", 404);
+        await sql(env, "UPDATE players SET banned_until = NULL, ban_reason = NULL, updated_at = ? WHERE username = ?", [
+          new Date().toISOString(),
+          target
+        ]);
+        return response({ success: true, target: target });
+      }
+
+      // Warnings are a counter plus the last note, shown to the player at login.
+      if (path === "/admin/warn") {
+        const admin = await requireAdmin(env, body);
+        if (!admin) return error("Admin authorization required.", 403);
+        const target = normalizeUsername(body.target);
+        if (!validUsername(target)) return error("Invalid username.");
+        if (isAdminName(target)) return error("Administrator accounts cannot be warned.", 403);
+        const player = await getPlayer(env, target);
+        if (!player) return error("Player not found.", 404);
+        const note = String(body.note || "").trim().slice(0, 160);
+        const total = (Number(player.warnings) || 0) + 1;
+        await sql(env, "UPDATE players SET warnings = ?, warning_note = ?, updated_at = ? WHERE username = ?", [
+          total,
+          note || null,
+          new Date().toISOString(),
+          target
+        ]);
+        return response({ success: true, target: target, warnings: total });
+      }
+
+      if (path === "/admin/clear-warning") {
+        const admin = await requireAdmin(env, body);
+        if (!admin) return error("Admin authorization required.", 403);
+        const target = normalizeUsername(body.target);
+        if (!validUsername(target)) return error("Invalid username.");
+        const player = await getPlayer(env, target);
+        if (!player) return error("Player not found.", 404);
+        await sql(env, "UPDATE players SET warnings = 0, warning_note = NULL, updated_at = ? WHERE username = ?", [
+          new Date().toISOString(),
+          target
+        ]);
+        return response({ success: true, target: target });
       }
 
       // ADMIN STAT OVERRIDE
@@ -8334,10 +8483,12 @@ export default {
           '<div class="admin-row-actions admin-mod-actions">' +
             '<select data-ban-select="' + escapeHtml(account.username) + '" aria-label="Ban length"' +
               (account.admin ? " disabled" : "") + ">" +
+              '<option value="10">10 minutes</option>' +
               '<option value="60">1 hour</option>' +
               '<option value="1440" selected>1 day</option>' +
               '<option value="10080">7 days</option>' +
               '<option value="43200">30 days</option>' +
+              '<option value="525600">1 year</option>' +
               '<option value="forever">Forever</option>' +
             "</select>" +
             '<button type="button" class="btn btn-orange admin-btn-small" data-admin-ban="' +
@@ -11446,20 +11597,46 @@ export default {
     }
   }
 
+  // Two speeds: check quickly while the other player owes a move (or while
+  // waiting for someone to join), and relax while it is your own turn.
+  var ONLINE_POLL_FAST_MS = 400;
+  var ONLINE_POLL_SLOW_MS = 1200;
+
   function stopOnlinePolling() {
     if (online.timer) {
-      window.clearInterval(online.timer);
+      window.clearTimeout(online.timer);
       online.timer = null;
     }
   }
 
-  function startOnlinePolling() {
+  function onlinePollDelay() {
+    if (online.status === "waiting" || online.status === "searching") return ONLINE_POLL_FAST_MS;
+    if (online.status === "active") {
+      var myTurn = game.turn() === (online.you === "white" ? "w" : "b");
+      return myTurn ? ONLINE_POLL_SLOW_MS : ONLINE_POLL_FAST_MS;
+    }
+    return ONLINE_POLL_SLOW_MS;
+  }
+
+  function scheduleOnlinePoll(delay) {
     stopOnlinePolling();
-    online.timer = window.setInterval(pollOnlineMatch, 1600);
+    if (!online.matchId || !online.token || online.status === "finished") return;
+    online.timer = window.setTimeout(function () {
+      online.timer = null;
+      pollOnlineMatch();
+    }, typeof delay === "number" ? delay : onlinePollDelay());
+  }
+
+  function startOnlinePolling() {
+    scheduleOnlinePoll(0);
   }
 
   async function pollOnlineMatch() {
+    stopOnlinePolling();
     if (online.busy || !online.matchId || !online.token) return;
+    // Background tabs are throttled by the browser anyway. Catch up the moment
+    // the tab is visible again instead of burning requests while hidden.
+    if (document.hidden) return;
     online.busy = true;
     try {
       var data = await workerRequest("/match/state", "POST", {
@@ -11472,8 +11649,17 @@ export default {
       setOnlineStatus("Connection problem", "Still trying to reach the match server.");
     } finally {
       online.busy = false;
+      if (online.matchId && online.token && online.status !== "finished") scheduleOnlinePoll();
     }
   }
+
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      stopOnlinePolling();
+      return;
+    }
+    if (online.matchId && online.token && online.status !== "finished") scheduleOnlinePoll(0);
+  });
 
   function appendOnlineChat(chat) {
     while (online.appliedChat < chat.length) {
@@ -11616,6 +11802,8 @@ export default {
       });
       online.appliedMoves = Math.min(data.match.moves.length, online.appliedMoves + 1);
       applyOnlineMatch(data.match, false);
+      // The other player now owes a move, so look for it promptly.
+      if (online.status !== "finished") scheduleOnlinePoll(ONLINE_POLL_FAST_MS);
     } catch (err) {
       toast(err.message || "Your move was not accepted.", "error");
       // Roll back to the server's move list.
